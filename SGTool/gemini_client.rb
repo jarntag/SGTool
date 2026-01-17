@@ -165,17 +165,35 @@ module SGTool
       return "Error: Image not found." unless File.exist?(image_path)
 
       # 1. Encode image
-      image_data = File.read(image_path)
+      begin
+        image_data = File.binread(image_path)
+      rescue StandardError => e
+        return "Error: ไม่สามารถอ่านไฟล์ภาพได้ (#{e.message})\nลองจับภาพใหม่อีกครั้ง"
+      end
+      if image_data.nil? || image_data.bytesize < 1024
+        return "Error: ไฟล์ภาพมีขนาดเล็กเกินไปหรือเสียหาย (#{image_data ? image_data.bytesize : 0} bytes)\nลองจับภาพใหม่ หรือเปลี่ยนเป็น JPG/PNG ใหม่"
+      end
       base64_image = Base64.strict_encode64(image_data)
       mime_type = mime_type_for_path(image_path)
 
+      # Check file size (Gemini has limits, typically 20MB for images)
+      file_size_mb = image_data.bytesize / (1024.0 * 1024.0)
+      
       begin
-        puts "SGTool: Gemini upload model=#{model_name} mime=#{mime_type} bytes=#{image_data.bytesize} path=#{image_path}"
-      rescue StandardError
+        puts "SGTool: Gemini upload model=#{model_name} mime=#{mime_type} size=#{file_size_mb.round(2)}MB bytes=#{image_data.bytesize} path=#{image_path}"
+        puts "SGTool: Image first 16 bytes: #{image_data.bytes[0...16].inspect}"
+      rescue StandardError => e
+        puts "SGTool: Debug output error: #{e.message}"
       end
 
+      # Validate MIME type
       if mime_type == 'application/octet-stream' || mime_type == 'image/bmp'
         return "Error: ไฟล์ภาพที่ได้มาอาจไม่ใช่ PNG/JPG/WEBP ที่ Gemini รองรับ (mime=#{mime_type})\nลองตั้งค่าให้จับภาพเป็น PNG หรือ JPG แล้วลองใหม่"
+      end
+      
+      # Check file size
+      if file_size_mb > 20
+        return "Error: ไฟล์ภาพใหญ่เกินไป (#{file_size_mb.round(2)} MB)\nGemini API รองรับไฟล์ภาพไม่เกิน 20 MB\nลองลดความละเอียดภาพ หรือเปลี่ยนรูปแบบเป็น JPG"
       end
 
       # 2. Prepare JSON body (v1beta)
@@ -269,12 +287,14 @@ module SGTool
               return "Error: ไม่พบ/ไม่สามารถใช้ model '#{model_name}' (HTTP 404)\nกรุณาเปิด Settings แล้วเปลี่ยนเป็น model ที่รองรับ (เช่น gemini-1.5-flash)"
             end
 
-            if response.code == '400' && message.include?('Unable to process input image')
+            if response.code == '400' && (message.include?('Unable to process input image') || reason == 'INVALID_ARGUMENT')
               # One automatic retry with swapped part ordering (often fixes strict parsers)
+              puts "SGTool: Got INVALID_ARGUMENT, trying alternate part ordering..."
               begin
                 alternate_body = build_request_body.call(!prefer_image_first)
                 retry_resp = send_request.call(alternate_body)
                 if retry_resp.code == '200'
+                  puts "SGTool: Retry successful with alternate ordering!"
                   json_response = JSON.parse(retry_resp.body)
                   parts = extract_parts_from_generate_content_response(json_response)
                   image = extract_first_image_from_parts(parts)
@@ -291,12 +311,35 @@ module SGTool
 
                   return text unless text.to_s.empty?
                   return "Error parsing response: #{retry_resp.body}"
+                else
+                  puts "SGTool: Retry failed with code #{retry_resp.code}"
                 end
-              rescue StandardError
+              rescue StandardError => e
+                puts "SGTool: Retry error: #{e.class} - #{e.message}"
                 # Ignore retry errors and fall back to guidance below.
               end
 
-              return "Error: ไม่สามารถประมวลผลภาพที่ส่งเข้าไปได้ (INVALID_ARGUMENT)\n\nแนวทางแก้เร็ว ๆ:\n- ลองใหม่อีกครั้ง (บางครั้งเป็นปัญหาชั่วคราว)\n- ถ้าใช้โหมดสร้างภาพ: แนะนำใช้ model 'gemini-2.5-flash-image' ก่อน\n- ลดขนาดภาพ/ลองเป็น JPG/PNG (ตอนนี้ SGTool จะลองสลับลำดับ parts ให้อัตโนมัติแล้ว)"
+              # Build helpful error message based on context
+              error_msg = "Error: ไม่สามารถประมวลผลภาพที่ส่งเข้าไปได้ (INVALID_ARGUMENT)\n"
+              error_msg += "\nรายละเอียด: #{message}" unless message.empty?
+              error_msg += "\n\nสาเหตุที่เป็นไปได้:\n"
+              error_msg += "1. Model '#{model_name}' อาจไม่รองรับ image-to-image generation\n"
+              error_msg += "2. รูปแบบหรือขนาดของภาพไม่เข้ากับ model นี้\n"
+              error_msg += "3. API มีปัญหาชั่วคราว\n"
+              error_msg += "\nแนวทางแก้:\n"
+              
+              if image_model?(model_name)
+                error_msg += "✓ ลองเปลี่ยนเป็น 'gemini-2.0-flash-exp' (รองรับ image generation ดี)\n"
+                error_msg += "✓ หรือ 'imagen-3.0-generate-001' (โหมด generate เฉพาะ)\n"
+              else
+                error_msg += "✓ สำหรับวิเคราะห์: ใช้ 'gemini-2.0-flash-exp' หรือ 'gemini-1.5-pro'\n"
+                error_msg += "✓ สำหรับสร้างภาพ: ใช้ 'imagen-3.0-generate-001'\n"
+              end
+              
+              error_msg += "✓ ลดขนาดภาพ หรือลองบันทึกเป็น JPG/PNG ใหม่\n"
+              error_msg += "\nไฟล์ debug: #{File.basename(image_path)} (#{file_size_mb.round(2)} MB, #{mime_type})"
+              
+              return error_msg
             end
           rescue StandardError
             # Fall back to raw error output below.

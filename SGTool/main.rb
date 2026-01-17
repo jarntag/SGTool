@@ -11,6 +11,7 @@ module SGTool
     
     # Store toolbar reference for cleanup
     @toolbar = nil
+    @history = []
 
     def self.file_ok?(path)
       return false unless File.exist?(path)
@@ -54,6 +55,7 @@ module SGTool
         rep.load_file(normalize_path(input_path))
         rep.save_file(normalize_path(output_path))
         ok = file_ok?(output_path)
+        File.delete(output_path) if !ok && File.exist?(output_path)
         puts "SGTool: ImageRep re-encode ok=#{ok} out=#{output_path}"
         ok
       rescue => e
@@ -214,6 +216,12 @@ module SGTool
         return
       end
 
+      history_json = begin
+        JSON.generate(@history || [])
+      rescue StandardError
+        '[]'
+      end
+
       html = <<-HTML
         <!DOCTYPE html>
         <html>
@@ -222,6 +230,7 @@ module SGTool
           <style>
             body { font-family: 'Segoe UI', Tahoma, sans-serif; margin: 0; background: #0b1220; color: #e5e7eb; }
             .wrap { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; padding: 14px; height: calc(100vh - 28px); box-sizing: border-box; }
+            .col { display: flex; flex-direction: column; gap: 14px; height: 100%; }
             .panel { background: #111827; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden; }
             .panel h3 { margin: 0; padding: 12px 14px; font-size: 14px; background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.08); }
             .imgBox { display: flex; align-items: center; justify-content: center; padding: 12px; height: calc(100% - 46px); box-sizing: border-box; }
@@ -239,6 +248,14 @@ module SGTool
             .status { margin-top: 10px; font-size: 12px; opacity: 0.85; }
             .spinner { display:inline-block; width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.25); border-top-color: #3b82f6; border-radius: 999px; animation: spin 1s linear infinite; vertical-align: -2px; margin-right: 8px; }
             @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+            .resultBody { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+            .resultText { white-space: pre-wrap; word-wrap: break-word; background: #0b1220; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 10px; min-height: 120px; font-size: 13px; }
+            .resultActions { display: flex; gap: 10px; }
+            .historyList { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; max-height: 200px; overflow: auto; }
+            .historyItem { border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 10px; background: #0b1220; cursor: pointer; }
+            .historyItem:hover { border-color: rgba(59,130,246,0.8); }
+            .historyMeta { font-size: 11px; opacity: 0.8; margin-bottom: 4px; }
+            .historyPrompt { font-size: 12px; opacity: 0.9; }
           </style>
         </head>
         <body>
@@ -249,22 +266,43 @@ module SGTool
                 <img id="preview" />
               </div>
             </div>
-            <div class="panel">
-              <h3>Prompt & Model</h3>
-              <div class="form">
-                <label for="modelName">Model</label>
-                <select id="modelName">#{options_html}</select>
-                <div class="hint" id="modeHint"></div>
+            <div class="col">
+              <div class="panel">
+                <h3>Prompt & Model</h3>
+                <div class="form">
+                  <label for="modelName">Model</label>
+                  <select id="modelName">#{options_html}</select>
+                  <div class="hint" id="modeHint"></div>
 
-                <label for="prompt">Prompt</label>
-                <textarea id="prompt"></textarea>
+                  <label for="prompt">Prompt</label>
+                  <textarea id="prompt"></textarea>
 
-                <div class="btnRow">
-                  <button class="btnSecondary" onclick="openSettings()">⚙️ Settings</button>
-                  <button class="btnDanger" onclick="cancel()">Cancel</button>
-                  <button class="btnPrimary" id="sendBtn" onclick="send()">Send to AI</button>
+                  <div class="btnRow">
+                    <button class="btnSecondary" onclick="openSettings()">⚙️ Settings</button>
+                    <button class="btnDanger" onclick="cancel()">Cancel</button>
+                    <button class="btnPrimary" id="sendBtn" onclick="send()">Send to AI</button>
+                  </div>
+                  <div class="status" id="status"></div>
                 </div>
-                <div class="status" id="status"></div>
+              </div>
+              <div class="panel">
+                <h3>Result</h3>
+                <div class="resultBody">
+                  <div id="resultImageBlock" style="display:none;">
+                    <img id="resultImage" />
+                    <div class="resultActions">
+                      <button class="btnSecondary" onclick="saveImage()">💾 Save Image As...</button>
+                    </div>
+                  </div>
+                  <div class="resultText" id="resultText"></div>
+                  <div class="resultActions">
+                    <button class="btnSecondary" onclick="copyResult()">📋 Copy Result</button>
+                  </div>
+                </div>
+              </div>
+              <div class="panel">
+                <h3>History</h3>
+                <div class="historyList" id="historyList"></div>
               </div>
             </div>
           </div>
@@ -280,6 +318,14 @@ module SGTool
             const modeHint = document.getElementById('modeHint');
             const status = document.getElementById('status');
             const sendBtn = document.getElementById('sendBtn');
+            const resultText = document.getElementById('resultText');
+            const resultImageBlock = document.getElementById('resultImageBlock');
+            const resultImage = document.getElementById('resultImage');
+            const historyList = document.getElementById('historyList');
+
+            const initialHistory = #{history_json};
+            let history = Array.isArray(initialHistory) ? initialHistory : [];
+            let currentImageDataUri = null;
 
             let progressTimer = null;
 
@@ -333,6 +379,53 @@ module SGTool
               }
             }
 
+            function setResult(payload) {
+              const type = (payload && payload.type) || 'text';
+              const text = (payload && payload.text) || '';
+              const imageDataUri = payload && payload.imageDataUri ? payload.imageDataUri : null;
+              resultText.textContent = text;
+              currentImageDataUri = imageDataUri;
+
+              if (type === 'image' && imageDataUri) {
+                resultImageBlock.style.display = 'block';
+                resultImage.src = imageDataUri;
+              } else {
+                resultImageBlock.style.display = 'none';
+                resultImage.removeAttribute('src');
+              }
+            }
+
+            function renderHistory() {
+              if (!history.length) {
+                historyList.innerHTML = '<div class="historyItem">ยังไม่มีประวัติ</div>';
+                return;
+              }
+              historyList.innerHTML = history.map(function(h, idx) {
+                const prompt = (h.prompt || '').toString();
+                const shortPrompt = prompt.length > 90 ? prompt.slice(0, 90) + '…' : prompt;
+                const meta = (h.time || '') + ' • ' + (h.model || '');
+                return '<div class="historyItem" data-index="' + idx + '">' +
+                  '<div class="historyMeta">' + meta + '</div>' +
+                  '<div class="historyPrompt">' + shortPrompt + '</div>' +
+                '</div>';
+              }).join('');
+            }
+
+            historyList.addEventListener('click', function(evt) {
+              const item = evt.target.closest('.historyItem');
+              if (!item) return;
+              const idx = parseInt(item.getAttribute('data-index') || '-1', 10);
+              if (isNaN(idx) || idx < 0 || idx >= history.length) return;
+              const h = history[idx];
+              if (!h) return;
+              modelEl.value = h.model || modelEl.value;
+              promptEl.value = h.prompt || promptEl.value;
+              updateHint();
+              setResult({ type: h.result_type || 'text', text: h.result_text || '', imageDataUri: null });
+            });
+
+            renderHistory();
+
             function openSettings() {
               if (window.sketchup && sketchup.openSettings) {
                 sketchup.openSettings('');
@@ -356,6 +449,26 @@ module SGTool
               }
             }
 
+            function copyResult() {
+              const text = resultText.textContent || '';
+              if (!text) return;
+              navigator.clipboard.writeText(text).then(function() {
+                setStatus('Copied', false);
+              }, function() {
+                setStatus('Copy failed', false);
+              });
+            }
+
+            function saveImage() {
+              if (!currentImageDataUri) {
+                setStatus('No image to save', false);
+                return;
+              }
+              if (window.sketchup && sketchup.saveGeneratedImage) {
+                sketchup.saveGeneratedImage(currentImageDataUri);
+              }
+            }
+
             // Called by Ruby
             window.sgtool = {
               startProgress: function(text) { startProgress(text || 'Sending to AI'); },
@@ -363,6 +476,16 @@ module SGTool
               setError: function(text) {
                 stopProgress();
                 status.textContent = text || 'Error';
+              },
+              setResult: function(payload) {
+                stopProgress('Done');
+                setResult(payload || {});
+              },
+              addHistory: function(entry) {
+                if (!entry) return;
+                history.unshift(entry);
+                if (history.length > 20) history = history.slice(0, 20);
+                renderHistory();
               }
             };
           </script>
@@ -380,6 +503,34 @@ module SGTool
         begin
           dialog.close
         rescue StandardError
+        end
+      end
+
+      dialog.add_action_callback('saveGeneratedImage') do |_ctx, data_uri|
+        begin
+          data_uri = data_uri.to_s
+          if !data_uri.start_with?('data:') || !data_uri.include?(';base64,')
+            UI.messagebox('Error: รูปแบบข้อมูลรูปภาพไม่ถูกต้อง')
+            next
+          end
+
+          header, b64 = data_uri.split(';base64,', 2)
+          mime = header.sub('data:', '')
+          ext = case mime
+                when 'image/png' then 'png'
+                when 'image/jpeg' then 'jpg'
+                when 'image/webp' then 'webp'
+                else 'png'
+                end
+
+          path = UI.savepanel('Save Generated Image', nil, "sgtool_generated.#{ext}")
+          next unless path
+
+          bytes = Base64.decode64(b64)
+          File.binwrite(path, bytes)
+          UI.messagebox("✅ บันทึกรูปภาพแล้ว: #{path}")
+        rescue => e
+          UI.messagebox("Error: ไม่สามารถบันทึกรูปภาพได้: #{e.message}")
         end
       end
 
@@ -416,16 +567,77 @@ module SGTool
         end
 
         UI.start_timer(0, false) do
-          begin
-            result = GeminiClient.generate_content(api_key, chosen_model, chosen_prompt, image_path)
+          retry_count = 0
+          retry_paths = []
+          current_path = image_path
 
-            # Keep file if image processing fails; otherwise clean up.
+          begin
+            result = GeminiClient.generate_content(api_key, chosen_model, chosen_prompt, current_path)
+
+            # Auto-retry if image processing fails
+            if result.is_a?(String) && result.include?('Unable to process input image') && retry_count < 2
+              retry_count += 1
+
+              if retry_count == 1
+                # First retry: re-encode with ImageRep
+                begin
+                  dialog.execute_script("window.sgtool && window.sgtool.startProgress('Retrying: Re-encoding image')")
+                rescue StandardError
+                end
+
+                ext = File.extname(current_path).downcase
+                new_ext = (ext == '.png') ? '.jpg' : '.png'
+                base = File.basename(current_path, '.*')
+                dir = File.dirname(current_path)
+                retry_path = normalize_path(File.join(dir, "#{base}_reenc#{new_ext}"))
+
+                if self.try_reencode_image(current_path, retry_path)
+                  retry_paths << retry_path
+                  current_path = retry_path
+                  result = GeminiClient.generate_content(api_key, chosen_model, chosen_prompt, current_path)
+                end
+              elsif retry_count == 2
+                # Second retry: recapture with smaller size
+                begin
+                  dialog.execute_script("window.sgtool && window.sgtool.startProgress('Retrying: Smaller capture')")
+                rescue StandardError
+                end
+
+                view = Sketchup.active_model.active_view
+                if view
+                  mode = Settings.get_mode
+                  retry_w = (mode == 'generate') ? 640 : 1024
+                  retry_h = (mode == 'generate') ? 480 : 768
+
+                  ext = File.extname(current_path).downcase
+                  new_ext = (ext == '.png') ? '.jpg' : '.png'
+                  base = File.basename(current_path, '.*')
+                  dir = File.dirname(current_path)
+                  retry_path = normalize_path(File.join(dir, "#{base}_small#{new_ext}"))
+
+                  compression = (new_ext == '.jpg') ? 0.80 : nil
+                  if self.try_write_image(view, retry_path, retry_w, retry_h, true, compression)
+                    retry_paths << retry_path
+                    current_path = retry_path
+                    result = GeminiClient.generate_content(api_key, chosen_model, chosen_prompt, current_path)
+                  end
+                end
+              end
+            end
+
+            # Clean up retry temp files
+            retry_paths.each do |p|
+              File.delete(p) if File.exist?(p)
+            rescue StandardError
+            end
+
+            # Keep original file if image processing fails; otherwise clean up.
             if result.is_a?(String) && result.include?('Unable to process input image')
               begin
                 dialog.execute_script("window.sgtool && window.sgtool.setError('Unable to process input image (kept file for debug)')")
               rescue StandardError
               end
-              UI.messagebox("หมายเหตุ: เก็บไฟล์ภาพไว้เพื่อดีบักที่\n#{image_path}")
+              UI.messagebox("หมายเหตุ: เก็บไฟล์ภาพไว้เพื่อดีบักที่\n#{image_path}\n\nลองเปลี่ยน Model เป็น 'gemini-2.5-flash-image' หรือปรับ prompt อีกครั้ง")
             else
               File.delete(image_path) if File.exist?(image_path)
             end
@@ -446,7 +658,45 @@ module SGTool
               end
               UI.messagebox(result)
             else
-              self.show_result_dialog(result)
+              result_type = 'text'
+              text = ''
+              image_data_uri = nil
+
+              if result.is_a?(Hash) && result['type'] == 'image'
+                result_type = 'image'
+                text = result['text'].to_s
+                mime = result['mime_type'].to_s
+                data = result['data'].to_s
+                if !mime.empty? && !data.empty?
+                  image_data_uri = "data:#{mime};base64,#{data}"
+                end
+              else
+                text = result.to_s
+              end
+
+              payload = {
+                'type' => result_type,
+                'text' => text,
+                'imageDataUri' => image_data_uri
+              }
+
+              entry = {
+                'time' => Time.now.strftime('%Y-%m-%d %H:%M:%S'),
+                'model' => chosen_model,
+                'prompt' => chosen_prompt,
+                'result_type' => result_type,
+                'result_text' => text
+              }
+
+              @history ||= []
+              @history.unshift(entry)
+              @history = @history.first(20)
+
+              begin
+                dialog.execute_script("window.sgtool && window.sgtool.setResult(#{payload.to_json})")
+                dialog.execute_script("window.sgtool && window.sgtool.addHistory(#{entry.to_json})")
+              rescue StandardError
+              end
             end
           rescue => e
             begin
