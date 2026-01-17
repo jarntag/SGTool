@@ -1,6 +1,7 @@
 require 'sketchup.rb'
 require 'json'
 require 'base64'
+require 'fileutils'
 
 # Load other modules
 Sketchup.require File.join(File.dirname(__FILE__), 'settings')
@@ -12,6 +13,32 @@ module SGTool
     # Store toolbar reference for cleanup
     @toolbar = nil
     @history = []
+
+    def self.ensure_dir(path)
+      return nil if path.nil? || path.to_s.strip.empty?
+      FileUtils.mkdir_p(path)
+      path
+    rescue StandardError
+      nil
+    end
+
+    def self.output_base_dir
+      folder = Settings.get_output_folder.to_s.strip
+      return nil if folder.empty?
+      normalize_path(folder)
+    end
+
+    def self.capture_dir
+      base = output_base_dir
+      return nil unless base
+      ensure_dir(normalize_path(File.join(base, 'capture')))
+    end
+
+    def self.result_dir
+      base = output_base_dir
+      return nil unless base
+      ensure_dir(normalize_path(File.join(base, 'result')))
+    end
 
     def self.file_ok?(path)
       return false unless File.exist?(path)
@@ -90,7 +117,8 @@ module SGTool
       model = Sketchup.active_model
       
       # Create temp file path (unique to avoid collisions/locks)
-      temp_dir = normalize_path(ENV['TEMP'] || ENV['TMP'] || '/tmp')
+      base_capture_dir = capture_dir
+      temp_dir = base_capture_dir || normalize_path(ENV['TEMP'] || ENV['TMP'] || '/tmp')
       stamp = Time.now.strftime('%Y%m%d_%H%M%S')
       nonce = rand(1000..9999)
       base_name = "sgtool_capture_#{stamp}_#{nonce}"
@@ -523,7 +551,13 @@ module SGTool
                 else 'png'
                 end
 
-          path = UI.savepanel('Save Generated Image', nil, "sgtool_generated.#{ext}")
+          default_dir = nil
+          begin
+            base_dir = output_base_dir
+            default_dir = normalize_path(File.join(base_dir, 'result')) if base_dir
+          rescue StandardError
+          end
+          path = UI.savepanel('Save Generated Image', default_dir, "sgtool_generated.#{ext}")
           next unless path
 
           bytes = Base64.decode64(b64)
@@ -631,7 +665,16 @@ module SGTool
             rescue StandardError
             end
 
-            # Keep original file if image processing fails; otherwise clean up.
+            # Keep original file if image processing fails; otherwise clean up (unless user chose output folder).
+            keep_capture = false
+            begin
+              base_dir = output_base_dir
+              if base_dir
+                keep_capture = normalize_path(image_path).start_with?(normalize_path(File.join(base_dir, 'capture')))
+              end
+            rescue StandardError
+            end
+
             if result.is_a?(String) && result.include?('Unable to process input image')
               begin
                 dialog.execute_script("window.sgtool && window.sgtool.setError('Unable to process input image (kept file for debug)')")
@@ -639,7 +682,7 @@ module SGTool
               end
               UI.messagebox("หมายเหตุ: เก็บไฟล์ภาพไว้เพื่อดีบักที่\n#{image_path}\n\nลองเปลี่ยน Model เป็น 'gemini-2.5-flash-image' หรือปรับ prompt อีกครั้ง")
             else
-              File.delete(image_path) if File.exist?(image_path)
+              File.delete(image_path) if File.exist?(image_path) && !keep_capture
             end
 
             begin
@@ -674,6 +717,27 @@ module SGTool
                 text = result.to_s
               end
 
+              saved_result_path = nil
+              if result_type == 'image' && !data.to_s.empty?
+                begin
+                  dir = result_dir
+                  if dir
+                    ext = case mime
+                          when 'image/png' then 'png'
+                          when 'image/jpeg' then 'jpg'
+                          when 'image/webp' then 'webp'
+                          else 'png'
+                          end
+                    base = File.basename(image_path.to_s, '.*')
+                    stamp = Time.now.strftime('%Y%m%d_%H%M%S')
+                    saved_result_path = normalize_path(File.join(dir, "#{base}_result_#{stamp}.#{ext}"))
+                    File.binwrite(saved_result_path, Base64.decode64(data))
+                  end
+                rescue StandardError => e
+                  puts "SGTool: Could not save result image - #{e.class}: #{e.message}"
+                end
+              end
+
               payload = {
                 'type' => result_type,
                 'text' => text,
@@ -685,7 +749,8 @@ module SGTool
                 'model' => chosen_model,
                 'prompt' => chosen_prompt,
                 'result_type' => result_type,
-                'result_text' => text
+                'result_text' => text,
+                'result_path' => saved_result_path
               }
 
               @history ||= []

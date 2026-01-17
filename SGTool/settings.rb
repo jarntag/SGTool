@@ -1,3 +1,5 @@
+require 'json'
+
 module SGTool
   module Settings
     
@@ -5,7 +7,8 @@ module SGTool
       'api_key' => '',
       'model_name' => 'gemini-1.5-flash',
       'prompt' => 'Describe this architectural view in detail for a client presentation. Focus on style, materials, and atmosphere.',
-      'mode' => 'analyze'
+      'mode' => 'analyze',
+      'output_folder' => ''
     }
     
     # Available models
@@ -207,6 +210,15 @@ module SGTool
                 <textarea id="prompt" name="prompt" placeholder="Enter your prompt...">#{settings['prompt']}</textarea>
                 <div class="hint" id="promptHint">For Gemini: Describe what to analyze. For Nano Banana: Describe image to generate</div>
               </div>
+
+              <div class="form-group">
+                <label for="outputFolder">📁 Output Folder (capture/result):</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="text" id="outputFolder" name="outputFolder" value="#{settings['output_folder']}" placeholder="C:\\path\\to\\folder">
+                  <button type="button" class="btn-test" style="flex:0 0 auto;" onclick="chooseFolder()">เลือกโฟลเดอร์</button>
+                </div>
+                <div class="hint">ระบบจะสร้างโฟลเดอร์ย่อย capture และ result อัตโนมัติ</div>
+              </div>
               
               <div class="button-group">
                 <button type="button" class="btn-test" onclick="testApiKey()">🧪 Test API Key</button>
@@ -241,6 +253,7 @@ module SGTool
               var apiKey = document.getElementById('apiKey').value;
               var modelName = document.getElementById('modelName').value;
               var prompt = document.getElementById('prompt').value;
+              var outputFolder = document.getElementById('outputFolder').value;
               
               if (!apiKey.trim()) {
                 alert('กรุณาใส่ API Key');
@@ -258,7 +271,7 @@ module SGTool
               }
               
               // Send data to SketchUp
-              sketchup.saveSettings(apiKey, modelName, prompt);
+              sketchup.saveSettings(apiKey, modelName, prompt, outputFolder);
             });
 
             function testApiKey() {
@@ -277,6 +290,12 @@ module SGTool
             function cancelSettings() {
               sketchup.closeDialog();
             }
+
+            function chooseFolder() {
+              if (window.sketchup && sketchup.selectFolder) {
+                sketchup.selectFolder('');
+              }
+            }
           </script>
         </body>
         </html>
@@ -285,15 +304,27 @@ module SGTool
       dialog.set_html(html)
       
       # Add callback for save
-      dialog.add_action_callback("saveSettings") do |action_context, api_key, model_name, prompt|
+      dialog.add_action_callback("saveSettings") do |action_context, api_key, model_name, prompt, output_folder|
         new_settings = {
           'api_key' => api_key,
           'model_name' => model_name,
-          'prompt' => prompt
+          'prompt' => prompt,
+          'output_folder' => output_folder
         }
         self.save_settings(new_settings)
         UI.messagebox("✅ บันทึกการตั้งค่าเรียบร้อย")
         dialog.close
+      end
+
+      dialog.add_action_callback("selectFolder") do |action_context, _|
+        begin
+          folder = UI.select_directory(title: 'Select Output Folder')
+          if folder && !folder.to_s.strip.empty?
+            dialog.execute_script("document.getElementById('outputFolder').value = #{folder.to_json}")
+          end
+        rescue => e
+          UI.messagebox("Error: ไม่สามารถเลือกโฟลเดอร์ได้: #{e.message}")
+        end
       end
 
       dialog.add_action_callback("testApiKey") do |action_context, api_key, model_name|
@@ -321,8 +352,8 @@ module SGTool
     def self.show_simple_settings
       settings = self.load_settings
       
-      prompts = ["API Key", "Model Name", "Prompt"]
-      defaults = [settings['api_key'], settings['model_name'], settings['prompt']]
+      prompts = ["API Key", "Model Name", "Prompt", "Output Folder"]
+      defaults = [settings['api_key'], settings['model_name'], settings['prompt'], settings['output_folder']]
       
       results = UI.inputbox(prompts, defaults, "SGTool Settings")
       
@@ -330,7 +361,8 @@ module SGTool
         new_settings = {
           'api_key' => results[0],
           'model_name' => results[1],
-          'prompt' => results[2]
+          'prompt' => results[2],
+          'output_folder' => results[3]
         }
         self.save_settings(new_settings)
         UI.messagebox("✅ บันทึกการตั้งค่าเรียบร้อย")
@@ -370,6 +402,10 @@ module SGTool
 
     def self.get_prompt
       Sketchup.read_default('SGTool', 'prompt', DEFAULTS['prompt'])
+    end
+
+    def self.get_output_folder
+      Sketchup.read_default('SGTool', 'output_folder', '')
     end
     
     def self.get_mode
